@@ -3,6 +3,7 @@
 services:
   # ── API Gateway ────────────────────────────────────────────────────────────
   gateway:
+    image: vox-auditor-backend:latest
     build:
       context: .
       dockerfile: backend.Dockerfile
@@ -26,9 +27,7 @@ services:
 
   # ── Microservices ──────────────────────────────────────────────────────────
   review-store:
-    build:
-      context: .
-      dockerfile: backend.Dockerfile
+    image: vox-auditor-backend:latest
     container_name: vox-review-store
     command: ["gunicorn", "-k", "uvicorn.workers.UvicornWorker", "-w", "2", "-b", "0.0.0.0:8001", "--chdir", "services/review_store", "main:app"]
     volumes:
@@ -37,9 +36,7 @@ services:
       - vox-net
 
   vector-search:
-    build:
-      context: .
-      dockerfile: backend.Dockerfile
+    image: vox-auditor-backend:latest
     container_name: vox-vector-search
     # Vector search loads a PyTorch model into memory, 1 worker is safer for RAM limits
     command: ["gunicorn", "-k", "uvicorn.workers.UvicornWorker", "-w", "1", "-b", "0.0.0.0:8002", "--timeout", "120", "--chdir", "services/vector_search", "main:app"]
@@ -49,9 +46,7 @@ services:
       - vox-net
 
   analytics:
-    build:
-      context: .
-      dockerfile: backend.Dockerfile
+    image: vox-auditor-backend:latest
     container_name: vox-analytics
     command: ["gunicorn", "-k", "uvicorn.workers.UvicornWorker", "-w", "2", "-b", "0.0.0.0:8003", "--chdir", "services/analytics", "main:app"]
     volumes:
@@ -60,9 +55,7 @@ services:
       - vox-net
 
   qa-agent:
-    build:
-      context: .
-      dockerfile: backend.Dockerfile
+    image: vox-auditor-backend:latest
     container_name: vox-qa-agent
     environment:
       - VECTOR_SEARCH_URL=http://vector-search:8002
