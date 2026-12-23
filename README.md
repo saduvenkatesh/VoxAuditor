@@ -240,3 +240,4 @@ VoxAuditor/
 - Introduce **Apache Kafka** for real-time multi-channel review ingestion and **Redis** for caching pre-aggregated dashboard metrics.
 - Implement full **comparative query mode** (currently routed to factual search) and optional local/hosted LLM synthesis on top of the same citation-verification layer.
 - Add automated integration tests against the containerized microservices and GitHub Actions CI.
+
