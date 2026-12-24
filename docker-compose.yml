@@ -59,6 +59,8 @@ services:
     container_name: vox-qa-agent
     environment:
       - VECTOR_SEARCH_URL=http://vector-search:8002
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - GEMINI_MODEL=${GEMINI_MODEL:-gemini-2.5-flash}
     command: ["gunicorn", "-k", "uvicorn.workers.UvicornWorker", "-w", "2", "-b", "0.0.0.0:8004", "--timeout", "90", "--chdir", "services/qa_agent", "main:app"]
     depends_on:
       - vector-search

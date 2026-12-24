@@ -5,6 +5,7 @@ Vector Search Service (port 8002) via HTTP — no direct Python imports.
 
 This is the key microservices pattern: inter-service communication via REST.
 """
+import json
 import re
 import os
 from typing import Optional
@@ -17,8 +18,15 @@ from pydantic import BaseModel
 os.environ["USE_TF"] = "0"
 os.environ["TRANSFORMERS_NO_TF"] = "1"
 
-# ── Inter-service URL ─────────────────────────────────────────────────────────
+# ── Inter-service URL & optional LLM config ──────────────────────────────────
 VECTOR_SEARCH_URL = os.getenv("VECTOR_SEARCH_URL", "http://localhost:8002")
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+
+
+def _get_gemini_config() -> tuple[str, str]:
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    model = os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+    return api_key, model
 
 # ── NLP helpers (mirrors qa_agent.py) ────────────────────────────────────────
 STEM_MAPPING = {
@@ -141,6 +149,124 @@ async def call_temporal_trend_search(query: str, product: str = None, n_results:
         return resp.json()
 
 
+# ── Optional Gemini LLM Synthesis with Strict Citation Validation ────────────
+async def _synthesize_with_gemini(
+    query: str,
+    reviews: list,
+    query_type: str,
+    steps: list,
+    trend_summary: Optional[str] = None,
+) -> Optional[dict]:
+    """Synthesize a grounded answer with Gemini and validate every citation ID."""
+    api_key, model = _get_gemini_config()
+    if not api_key or not reviews:
+        return None
+
+    context_reviews = reviews[:12]
+    evidence_lines = []
+    for idx, r in enumerate(context_reviews, start=1):
+        evidence_lines.append(
+            f"[Review #{idx}] ({r['product']} | {r['model']} | {r['date']} | "
+            f"{r['rating']}/5 | {r.get('category_tag', 'Unknown')}): \"{r['text']}\""
+        )
+    evidence_block = "\n".join(evidence_lines)
+
+    trend_block = f"\nComputed monthly trend statistics:\n{trend_summary}\n" if trend_summary else ""
+    system_instruction = (
+        "You are Vox Auditor, a strictly grounded customer-review analyst. "
+        "Answer ONLY using the numbered reviews provided. Never invent facts, policies, or counts. "
+        "If the provided reviews do NOT directly answer the user's question "
+        "(for example, the question asks about a defect, product, or policy not mentioned in the reviews), "
+        "set answerable to false. "
+        "If answerable is true, cite supporting reviews inline using exact [Review #N] tags "
+        "and include every cited integer N in cited_numbers. "
+        "Return JSON with keys: answerable (boolean), answer (string), cited_numbers (array of integers)."
+    )
+    user_prompt = (
+        f"Query type: {query_type}\n"
+        f"User question: {query}\n"
+        f"{trend_block}\n"
+        f"Retrieved reviews:\n{evidence_block}"
+    )
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    payload = {
+        "system_instruction": {"parts": [{"text": system_instruction}]},
+        "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+        "generationConfig": {
+            "temperature": 0.0,
+            "responseMimeType": "application/json",
+        },
+    }
+
+    steps.append(f"[LLM Synthesis] Calling Gemini ({model}) for grounded answer & answerability check...")
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(
+                url,
+                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                json=payload,
+            )
+            resp.raise_for_status()
+            body = resp.json()
+
+        raw_text = body["candidates"][0]["content"]["parts"][0]["text"]
+        parsed = json.loads(raw_text)
+    except Exception as exc:
+        steps.append(f"[LLM Fallback] Gemini unavailable ({type(exc).__name__}); using deterministic template synthesis.")
+        return None
+
+    if not parsed.get("answerable", False):
+        steps.append("[LLM Guardrail] Gemini determined retrieved reviews do not answer this question — refusing.")
+        return {
+            "answer": (
+                "I do not know. The retrieved customer reviews do not contain direct evidence "
+                "to answer this question. As a strict rule against hallucination, I cannot answer "
+                "without supporting review evidence."
+            ),
+            "citations": [],
+            "execution_steps": steps,
+            "generation_mode": f"llm:{model}",
+        }
+
+    answer_text = str(parsed.get("answer", "")).strip()
+    if not answer_text:
+        steps.append("[LLM Fallback] Empty Gemini answer; using deterministic template synthesis.")
+        return None
+
+    # Post-generation citation validator: allow ONLY integers in 1..len(context_reviews)
+    max_id = len(context_reviews)
+    cited_from_field = [n for n in parsed.get("cited_numbers", []) if isinstance(n, int) and 1 <= n <= max_id]
+    cited_from_text = [int(m) for m in re.findall(r"\[Review #(\d+)\]", answer_text) if 1 <= int(m) <= max_id]
+    valid_nums = sorted(set(cited_from_field) | set(cited_from_text))
+
+    if not valid_nums:
+        steps.append("[LLM Guardrail] Response had zero valid citations — refusing to prevent hallucination.")
+        return {
+            "answer": (
+                "I do not know. I could not verify supporting review citations for this answer. "
+                "As a strict rule against hallucination, I cannot respond without verified evidence."
+            ),
+            "citations": [],
+            "execution_steps": steps,
+            "generation_mode": f"llm:{model}",
+        }
+
+    citations = []
+    for num in valid_nums:
+        r_copy = context_reviews[num - 1].copy()
+        r_copy["citation_number"] = num
+        citations.append(r_copy)
+
+    steps.append(f"[Citation Validator] Verified {len(citations)} citation(s) against retrieved context.")
+    return {
+        "answer": answer_text,
+        "citations": citations,
+        "execution_steps": steps,
+        "generation_mode": f"llm:{model}",
+    }
+
+
 # ── Response builders ─────────────────────────────────────────────────────────
 async def _build_trend_response(query: str, filters: dict, steps: list) -> dict:
     steps.append("[Trend Mode] Calling vector-search service for temporal analysis...")
@@ -170,6 +296,16 @@ async def _build_trend_response(query: str, filters: dict, steps: list) -> dict:
         "stable": "**relatively stable**",
         "unknown": "unclear due to limited data",
     }
+
+    # Optional Gemini LLM synthesis (with automatic template fallback)
+    trend_summary = (
+        f"Direction: {direction.upper()}, Total relevant reviews: {trend_data['total_count']}, "
+        f"Monthly breakdown: "
+        + ", ".join(f"{m['month']}={m['complaint_count']} complaints (avg {m['avg_rating']}/5)" for m in trend_data["monthly_data"])
+    )
+    llm_result = await _synthesize_with_gemini(query, trend_data["matched_reviews"], "trend", steps, trend_summary=trend_summary)
+    if llm_result is not None:
+        return llm_result
 
     answer_lines = [
         f"{direction_emoji.get(direction, '')} Based on semantic analysis of "
@@ -222,7 +358,7 @@ async def _build_trend_response(query: str, filters: dict, steps: list) -> dict:
     return {"answer": "\n".join(answer_lines), "citations": citations, "execution_steps": steps}
 
 
-async def _build_factual_response(query: str, filters: dict, steps: list) -> dict:
+async def _build_factual_response(query: str, filters: dict, steps: list, query_type: str = "factual") -> dict:
     steps.append("[Factual Mode] Calling vector-search service for semantic search...")
 
     search_filters = {}
@@ -255,6 +391,11 @@ async def _build_factual_response(query: str, filters: dict, steps: list) -> dic
             feedback_msg += "I could not find any relevant reviews "
         feedback_msg += "matching your query. As a strict rule against hallucination, I cannot answer without direct review evidence."
         return {"answer": feedback_msg, "citations": [], "execution_steps": steps}
+
+    # Optional Gemini LLM synthesis (with automatic template fallback)
+    llm_result = await _synthesize_with_gemini(query, matched_reviews, query_type, steps)
+    if llm_result is not None:
+        return llm_result
 
     categories: dict = {}
     total_rating = 0
@@ -347,8 +488,7 @@ async def answer_question(query: str) -> dict:
     if query_type == "trend":
         return await _build_trend_response(query, filters, steps)
     else:
-        # comparative falls back to factual for now
-        return await _build_factual_response(query, filters, steps)
+        return await _build_factual_response(query, filters, steps, query_type=query_type)
 
 
 # ── App ───────────────────────────────────────────────────────────────────────
@@ -374,10 +514,13 @@ async def health():
             vs_status = resp.json().get("status", "unknown")
     except Exception:
         vs_status = "unreachable"
+    api_key, model = _get_gemini_config()
     return {
         "status": "ok",
         "service": "qa-agent",
         "vector_search_dependency": vs_status,
+        "llm_enabled": bool(api_key),
+        "llm_model": model if api_key else None,
     }
 
 

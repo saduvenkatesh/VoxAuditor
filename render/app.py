@@ -75,7 +75,14 @@ def health():
     rs = review_store.health()
     vs = vector_search.health()
     an = analytics.health()
-    qa = {"status": "ok" if vs.get("status") == "ok" else "degraded", "service": "qa-agent", "vector_search_dependency": vs.get("status")}
+    api_key, model = qa_agent._get_gemini_config()
+    qa = {
+        "status": "ok" if vs.get("status") == "ok" else "degraded",
+        "service": "qa-agent",
+        "vector_search_dependency": vs.get("status"),
+        "llm_enabled": bool(api_key),
+        "llm_model": model if api_key else None,
+    }
     results = {"review-store": rs, "vector-search": vs, "analytics": an, "qa-agent": qa}
     all_ok = all(r.get("status") == "ok" for r in results.values())
     return {"status": "ok" if all_ok else "degraded", "mode": "single-process-onnx", "services": results}
