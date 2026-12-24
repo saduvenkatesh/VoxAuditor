@@ -20,13 +20,50 @@ os.environ["TRANSFORMERS_NO_TF"] = "1"
 
 # ── Inter-service URL & optional LLM config ──────────────────────────────────
 VECTOR_SEARCH_URL = os.getenv("VECTOR_SEARCH_URL", "http://localhost:8002")
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GEMINI_MODEL = "gemini-flash-latest"
+_RESOLVED_GEMINI_MODEL: Optional[str] = None
 
 
 def _get_gemini_config() -> tuple[str, str]:
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    model = os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+    env_model = os.getenv("GEMINI_MODEL", "").strip()
+    model = env_model or _RESOLVED_GEMINI_MODEL or DEFAULT_GEMINI_MODEL
     return api_key, model
+
+
+async def _discover_flash_model(client: httpx.AsyncClient, api_key: str) -> Optional[str]:
+    """Query Google's ListModels API to auto-pick an available generateContent Flash model."""
+    global _RESOLVED_GEMINI_MODEL
+    try:
+        resp = await client.get(
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            headers={"x-goog-api-key": api_key},
+            timeout=10.0,
+        )
+        resp.raise_for_status()
+        models = resp.json().get("models", [])
+        candidates = []
+        for m in models:
+            name = m.get("name", "").removeprefix("models/")
+            methods = m.get("supportedGenerationMethods", [])
+            if "generateContent" in methods and "flash" in name.lower():
+                if not any(skip in name.lower() for skip in ("image", "tts", "audio", "embedding", "live")):
+                    candidates.append(name)
+        if not candidates:
+            for m in models:
+                name = m.get("name", "").removeprefix("models/")
+                if "generateContent" in m.get("supportedGenerationMethods", []) and "gemini" in name.lower():
+                    candidates.append(name)
+        if candidates:
+            # Prefer non-lite, non-preview, latest sorted descending
+            candidates.sort(key=lambda n: ("preview" in n or "exp" in n, "lite" in n, n), reverse=False)
+            stable = [c for c in candidates if "preview" not in c and "exp" not in c and "lite" not in c]
+            chosen = sorted(stable, reverse=True)[0] if stable else sorted(candidates, reverse=True)[0]
+            _RESOLVED_GEMINI_MODEL = chosen
+            return chosen
+    except Exception:
+        return None
+    return None
 
 # ── NLP helpers (mirrors qa_agent.py) ────────────────────────────────────────
 STEM_MAPPING = {
@@ -232,6 +269,17 @@ async def _synthesize_with_gemini(
                 headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
                 json=payload,
             )
+            if resp.status_code == 404:
+                discovered = await _discover_flash_model(client, api_key)
+                if discovered and discovered != model:
+                    model = discovered
+                    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+                    steps.append(f"[LLM Auto-Discover] Model returned 404; switching to available model '{model}'.")
+                    resp = await client.post(
+                        url,
+                        headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                        json=payload,
+                    )
             resp.raise_for_status()
             body = resp.json()
 
