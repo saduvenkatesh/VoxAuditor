@@ -2,13 +2,17 @@
 
 > **A containerized microservices & local RAG platform for turning messy customer reviews into trend intelligence and strictly grounded, citation-backed Q&A — with zero external API keys.**
 
+[![Live Demo](https://img.shields.io/badge/Live%20Demo-vox--auditor.onrender.com-46E3B7?logo=render&logoColor=white)](https://vox-auditor.onrender.com)
 ![Python](https://img.shields.io/badge/Python-3.11-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688?logo=fastapi&logoColor=white)
 ![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)
 ![Vite](https://img.shields.io/badge/Vite-8-646CFF?logo=vite&logoColor=white)
 ![ChromaDB](https://img.shields.io/badge/ChromaDB-1.0.12-orange)
+![ONNX](https://img.shields.io/badge/ONNX-all--MiniLM--L6--v2-005CED?logo=onnx&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)
 ![SQLite](https://img.shields.io/badge/SQLite-3-003B57?logo=sqlite&logoColor=white)
+
+> **Live Demo:** https://vox-auditor.onrender.com *(Hosted on Render Free Tier — first visit after 15 min idle may take ~30–60s to wake up.)*
 
 ---
 
@@ -85,7 +89,7 @@ All backend services communicate on the isolated Docker bridge network `vox-net`
 ## How the Local RAG & Anti-Hallucination Pipeline Works
 
 1. **Data Enrichment (`shared/database.py`):** Regex-based complaint templates tag raw reviews (handling common typos such as `swich`, `noice`, `woble`, and `filtr`), extract the exact matching complaint sentence into `complaint_snippet`, and load indexed rows (`date`, `year_month`, `rating`, `product`) into SQLite.
-2. **Vector Indexing (`services/vector_search/main.py`):** On startup (and whenever `reviews.db` changes or `/api/reindex` is called), enriched review documents are embedded locally with `sentence-transformers` (`all-MiniLM-L6-v2`, 384-dim vectors) and stored in ChromaDB using cosine distance (`hnsw:space: cosine`) with metadata (`product`, `model`, `rating`, `date`, `year_month`, `month`, `category_tag`).
+2. **Vector Indexing (`services/vector_search/main.py`):** On startup (and whenever `reviews.db` changes or `/api/reindex` is called), enriched review documents are embedded locally with ChromaDB's built-in **ONNX Runtime** `all-MiniLM-L6-v2` (~79 MB, 384-dim vectors — no PyTorch required) and stored in ChromaDB using cosine distance (`hnsw:space: cosine`) with metadata (`product`, `model`, `rating`, `date`, `year_month`, `month`, `category_tag`).
 3. **Query Classification & Entity Extraction (`services/qa_agent/main.py`):**
    - Routes queries containing temporal terms (`getting worse`, `over time`, `rising`, `trend`, `mom`, etc.) to **Trend Mode** (`/search/temporal`).
    - Routes factual (and currently comparative) queries to **Factual Mode** (`/search/semantic`).
@@ -198,9 +202,13 @@ npm run dev
 VoxAuditor/
 ├── docker-compose.yml          # Orchestrates all 6 containers, vox-net, and shared-data volume
 ├── backend.Dockerfile          # Python 3.11 image shared by all 5 FastAPI services
-├── frontend.Dockerfile         # Multi-stage Node 18 build → Nginx Alpine image
-├── requirements.txt            # Python dependencies (FastAPI, ChromaDB, sentence-transformers, etc.)
+├── frontend.Dockerfile         # Multi-stage Node 22 build → Nginx Alpine image
+├── Dockerfile.render           # Lightweight single-process image for 512 MB free-tier hosts
+├── render.yaml                 # Render Blueprint for free auto-deploy from main
+├── requirements.txt            # Slim Python deps (FastAPI, ChromaDB, ONNX Runtime, etc.)
 ├── start_services.ps1          # Windows PowerShell launcher with port cleanup & health checks
+├── render/
+│   └── app.py                  # Single-process FastAPI wrapper serving API + React SPA on $PORT
 ├── shared/
 │   ├── database.py             # Enriches reviews.json & initializes indexed SQLite DB
 │   └── reviews.json            # Seeded 230-review dataset across 3 appliance lines
