@@ -57,6 +57,17 @@ COMPARATIVE_KEYWORDS = [
     "difference between", "between summer and winter",
 ]
 
+PRIORITY_KEYWORDS = [
+    "important", "priority", "prioritize", "prioritise", "urgent", "urgently",
+    "asap", "critical", "severe", "worst", "top complaint", "top issue",
+    "top problem", "biggest issue", "biggest problem", "biggest complaint",
+    "resolve first", "resolved first", "fix first", "fixed first", "focus on",
+    "resolve quickly", "resolved quickly", "quicly", "safety risk",
+    "main complaint", "most serious", "most urgent", "most critical",
+]
+
+SAFETY_TERMS = {"fire", "hazard", "dangerous", "melt", "melted", "melting", "burn", "burnt", "burning", "smoke", "shock"}
+
 
 def clean_and_stem(text: str) -> list:
     words = re.findall(r"\b\w+\b", text.lower())
@@ -68,6 +79,9 @@ def classify_query(query: str) -> str:
     for kw in TREND_KEYWORDS:
         if kw in normalized:
             return "trend"
+    for kw in PRIORITY_KEYWORDS:
+        if kw in normalized:
+            return "priority"
     for kw in COMPARATIVE_KEYWORDS:
         if kw in normalized:
             return "comparative"
@@ -472,6 +486,111 @@ async def _build_factual_response(query: str, filters: dict, steps: list, query_
     return {"answer": "\n".join(answer_lines), "citations": unique_citations, "execution_steps": steps}
 
 
+async def _build_priority_response(query: str, filters: dict, steps: list) -> dict:
+    """Rank critical complaints by safety risk, severity (low rating), and volume."""
+    steps.append("[Priority Mode] Broad urgency/priority question detected — retrieving critical defects across categories...")
+
+    search_filters = {"sentiment": "negative"}
+    if filters["product"]:
+        search_filters["product"] = filters["product"]
+
+    safety_batch = await call_semantic_search(
+        "dangerous fire hazard switch melted burnt burning defect failure",
+        filters=search_filters,
+        n_results=60,
+    )
+    general_batch = await call_semantic_search(
+        "loud noise grinding wobbling vibration chemical odor smell sensor bug broken",
+        filters=search_filters,
+        n_results=60,
+    )
+
+    by_id: dict = {}
+    for r in safety_batch + general_batch:
+        by_id[r["review_id"]] = r
+    all_neg = list(by_id.values())
+    steps.append(f"[Priority Mode] Collected {len(all_neg)} unique negative reviews across defect categories.")
+
+    if not all_neg:
+        return {
+            "answer": "I do not know. No negative customer reviews were found matching your scope.",
+            "citations": [],
+            "execution_steps": steps,
+        }
+
+    # Aggregate severity metrics per complaint category
+    cat_buckets: dict = {}
+    for r in all_neg:
+        cat = r.get("category_tag", "Other Complaints")
+        if cat in ("Praise", "Other Complaints"):
+            continue
+        cat_buckets.setdefault(cat, []).append(r)
+
+    ranked = []
+    for cat, items in cat_buckets.items():
+        total = len(items)
+        avg_rt = round(sum(x["rating"] for x in items) / total, 2)
+        critical_cnt = sum(1 for x in items if x["rating"] <= 2)
+        safety_hits = sum(
+            1 for x in items
+            if any(term in x["text"].lower() for term in SAFETY_TERMS)
+        )
+        ranked.append({
+            "category": cat,
+            "product": items[0]["product"],
+            "total": total,
+            "critical_cnt": critical_cnt,
+            "avg_rating": avg_rt,
+            "safety_hits": safety_hits,
+            "items": sorted(items, key=lambda x: (x["rating"], -x.get("similarity_score", 0))),
+        })
+
+    ranked.sort(key=lambda c: (c["safety_hits"] > 0, c["safety_hits"], -c["avg_rating"], c["critical_cnt"]), reverse=True)
+    steps.append(
+        "[Priority Mode] Top ranked defect: "
+        + (f"{ranked[0]['category']} ({ranked[0]['product']}, avg {ranked[0]['avg_rating']}/5, {ranked[0]['safety_hits']} safety hits)" if ranked else "none")
+    )
+
+    # Pick balanced representative critical reviews (up to 12 for Gemini context)
+    representative = []
+    for group in ranked[:4]:
+        representative.extend(group["items"][:3])
+    representative = representative[:12]
+
+    priority_summary = "Ranked defect severity across negative reviews:\n" + "\n".join(
+        f"{idx}. {c['category']} ({c['product']}): {c['total']} retrieved complaints, "
+        f"{c['critical_cnt']} critical (1-2★), avg rating {c['avg_rating']}/5, "
+        f"safety-keyword hits: {c['safety_hits']}"
+        for idx, c in enumerate(ranked, start=1)
+    )
+
+    llm_result = await _synthesize_with_gemini(
+        query, representative, "priority", steps, trend_summary=priority_summary
+    )
+    if llm_result is not None:
+        return llm_result
+
+    # Deterministic fallback when LLM is unavailable
+    lines = ["### Highest-Priority Complaints to Resolve First:"]
+    citations = []
+    cit_num = 1
+    for idx, c in enumerate(ranked[:3], start=1):
+        top_rev = c["items"][0]
+        r_copy = top_rev.copy()
+        r_copy["citation_number"] = cit_num
+        citations.append(r_copy)
+        safety_note = f", **{c['safety_hits']} safety/fire-hazard reports**" if c["safety_hits"] > 0 else ""
+        lines.append(
+            f"{idx}. **{c['category']} ({c['product']})** — Avg rating **{c['avg_rating']}/5**, "
+            f"{c['critical_cnt']} critical (1–2★) of {c['total']} complaints{safety_note}. "
+            f"Example [Review #{cit_num}]: \"{top_rev['text'][:110]}\""
+        )
+        cit_num += 1
+
+    steps.append("[Priority Mode] Deterministic severity ranking complete.")
+    return {"answer": "\n".join(lines), "citations": citations, "execution_steps": steps}
+
+
 async def answer_question(query: str) -> dict:
     """Main orchestration — classify, extract, route, respond."""
     steps = [f"Received query: '{query}'"]
@@ -487,8 +606,9 @@ async def answer_question(query: str) -> dict:
 
     if query_type == "trend":
         return await _build_trend_response(query, filters, steps)
-    else:
-        return await _build_factual_response(query, filters, steps, query_type=query_type)
+    if query_type == "priority":
+        return await _build_priority_response(query, filters, steps)
+    return await _build_factual_response(query, filters, steps, query_type=query_type)
 
 
 # ── App ───────────────────────────────────────────────────────────────────────
