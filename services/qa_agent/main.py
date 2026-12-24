@@ -111,6 +111,13 @@ CATALOG_KEYWORDS = [
     "catalog", "product lines",
 ]
 
+RECENT_KEYWORDS = [
+    "latest review", "latest reviews", "newest review", "newest reviews",
+    "recent review", "recent reviews", "most recent", "last review", "last reviews",
+    "oldest review", "oldest reviews", "earliest review", "earliest reviews",
+    "list latest", "show latest", "show recent", "list recent",
+]
+
 SAFETY_TERMS = {"fire", "hazard", "dangerous", "melt", "melted", "melting", "burn", "burnt", "burning", "smoke", "shock"}
 
 
@@ -124,6 +131,9 @@ def classify_query(query: str) -> str:
     for kw in CATALOG_KEYWORDS:
         if kw in normalized:
             return "catalog"
+    for kw in RECENT_KEYWORDS:
+        if kw in normalized:
+            return "recent"
     for kw in TREND_KEYWORDS:
         if kw in normalized:
             return "trend"
@@ -703,6 +713,61 @@ async def _build_catalog_response(query: str, steps: list) -> dict:
     return {"answer": "\n".join(lines), "citations": [], "execution_steps": steps, "generation_mode": "sql-catalog"}
 
 
+async def _build_recent_response(query: str, filters: dict, steps: list) -> dict:
+    """Answer latest/recent/oldest review queries directly via SQL ORDER BY date."""
+    import sqlite3
+
+    db_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "shared", "reviews.db"))
+    normalized = query.lower()
+    ascending = any(kw in normalized for kw in ("oldest", "earliest", "first review"))
+    order_dir = "ASC" if ascending else "DESC"
+    label = "Oldest" if ascending else "Latest"
+
+    # Optional explicit count like "latest 5 reviews"
+    num_match = re.search(r"\b(\d{1,2})\b", normalized)
+    limit = max(1, min(int(num_match.group(1)), 20)) if num_match else 8
+
+    sql = "SELECT * FROM reviews WHERE 1=1"
+    params: list = []
+    if filters["product"]:
+        sql += " AND product = ?"
+        params.append(filters["product"])
+    if filters["sentiment"] == "negative":
+        sql += " AND rating <= 3"
+    elif filters["sentiment"] == "positive":
+        sql += " AND rating >= 4"
+    sql += f" ORDER BY date {order_dir}, review_id {order_dir} LIMIT ?"
+    params.append(limit)
+
+    steps.append(f"[Recent Mode] Structured SQL query: ORDER BY date {order_dir} LIMIT {limit}.")
+    try:
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+        conn.close()
+    except Exception as exc:
+        steps.append(f"[Recent Mode] SQLite error: {type(exc).__name__}")
+        return {"answer": "I could not read reviews from the database.", "citations": [], "execution_steps": steps}
+
+    if not rows:
+        return {"answer": "No reviews matched your filter criteria.", "citations": [], "execution_steps": steps}
+
+    scope = f" for **{filters['product']}**" if filters["product"] else ""
+    lines = [f"### {label} {len(rows)} Reviews{scope}:"]
+    citations = []
+    for idx, r in enumerate(rows, start=1):
+        r_copy = r.copy()
+        r_copy["citation_number"] = idx
+        citations.append(r_copy)
+        lines.append(
+            f"- [Review #{idx}] **{r['date']}** • {r['product']} ({r['model']}) • "
+            f"**{r['rating']}/5** • _{r.get('category_tag', 'Unknown')}_: \"{r['text'][:120]}\""
+        )
+
+    steps.append(f"[Recent Mode] Returned {len(citations)} reviews ordered by date {order_dir}.")
+    return {"answer": "\n".join(lines), "citations": citations, "execution_steps": steps, "generation_mode": "sql-recent"}
+
+
 async def answer_question(query: str) -> dict:
     """Main orchestration — classify, extract, route, respond."""
     steps = [f"Received query: '{query}'"]
@@ -719,6 +784,8 @@ async def answer_question(query: str) -> dict:
         f"months={filters['months']}, keywords={filters['keywords']}"
     )
 
+    if query_type == "recent":
+        return await _build_recent_response(query, filters, steps)
     if query_type == "trend":
         return await _build_trend_response(query, filters, steps)
     if query_type == "priority":
