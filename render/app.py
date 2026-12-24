@@ -93,6 +93,16 @@ def get_dashboard():
     return analytics.get_dashboard_summary()
 
 
+@app.get("/api/classify/info")
+def get_classify_info():
+    return analytics.get_classification_info()
+
+
+@app.get("/api/classify/discover")
+def get_classify_discover():
+    return analytics.get_discovered_clusters()
+
+
 @app.get("/api/reviews")
 def get_reviews(
     product: Optional[str] = None,

@@ -154,10 +154,62 @@ def health():
     except Exception as e:
         return {"status": "error", "service": "analytics", "error": str(e)}
 
+def get_classification_info() -> dict:
+    """Summarize classification methods and confidence across reviews."""
+    conn = get_db_connection()
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(reviews)").fetchall()}
+    if "classification_method" not in cols:
+        conn.close()
+        return {"methods": {"regex-template": "legacy"}, "avg_confidence": None}
+    rows = conn.execute(
+        "SELECT classification_method, COUNT(*) as count, AVG(confidence) as avg_conf "
+        "FROM reviews GROUP BY classification_method"
+    ).fetchall()
+    conn.close()
+    return {
+        "methods": {
+            r["classification_method"] or "unknown": {
+                "count": r["count"],
+                "avg_confidence": round(r["avg_conf"], 4) if r["avg_conf"] is not None else None,
+            }
+            for r in rows
+        }
+    }
+
+
+def get_discovered_clusters() -> dict:
+    """Run online cosine centroid clustering on unmatched 'Other Complaints' reviews."""
+    conn = get_db_connection()
+    rows = [dict(r) for r in conn.execute(
+        "SELECT * FROM reviews WHERE rating <= 3 AND category_tag = 'Other Complaints'"
+    ).fetchall()]
+    conn.close()
+    if not rows:
+        return {"unmatched_count": 0, "clusters": [], "note": "All negative reviews matched known prototypes."}
+    import sys
+    if SHARED_DIR not in sys.path:
+        sys.path.insert(0, SHARED_DIR)
+    from classifier import discover_new_clusters
+    clusters = discover_new_clusters(rows)
+    return {"unmatched_count": len(rows), "clusters": clusters}
+
+
 @app.get("/dashboard")
 def dashboard():
     """Return full dashboard summary using SQL aggregation."""
     return get_dashboard_summary()
+
+
+@app.get("/classify/info")
+def classify_info():
+    """Return breakdown of classification methods and average confidence."""
+    return get_classification_info()
+
+
+@app.get("/classify/discover")
+def classify_discover():
+    """Surface emerging defect clusters from unmatched complaints."""
+    return get_discovered_clusters()
 
 if __name__ == "__main__":
     import uvicorn

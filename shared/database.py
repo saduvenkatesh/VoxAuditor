@@ -78,17 +78,17 @@ def enrich_review(r: dict):
     
     return r
 
-def setup_database():
+def setup_database(use_zero_shot: bool = True):
     print(f"Setting up SQLite database at {DB_PATH}")
-    
+
     # Remove existing DB if we want a fresh migration
     if os.path.exists(DB_PATH):
         os.remove(DB_PATH)
-        
+
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
 
-    # Create reviews table
+    # Create reviews table (includes confidence & classification_method)
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS reviews (
             review_id TEXT PRIMARY KEY,
@@ -100,11 +100,13 @@ def setup_database():
             reviewer TEXT,
             text TEXT,
             category_tag TEXT,
-            complaint_snippet TEXT
+            complaint_snippet TEXT,
+            confidence REAL,
+            classification_method TEXT
         )
     ''')
-    
-    # Create an index on date for faster time-series queries
+
+    # Create indexes for faster time-series and facet queries
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_reviews_date ON reviews(date)')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_reviews_year_month ON reviews(year_month)')
     cursor.execute('CREATE INDEX IF NOT EXISTS idx_reviews_rating ON reviews(rating)')
@@ -118,17 +120,38 @@ def setup_database():
         conn.close()
         return
 
+    print(f"Enriching {len(reviews)} reviews...")
+    if use_zero_shot:
+        try:
+            try:
+                from shared.classifier import classify_reviews_zero_shot
+            except ImportError:
+                from classifier import classify_reviews_zero_shot
+            reviews = classify_reviews_zero_shot(reviews)
+            print("Classification mode: zero-shot ONNX embeddings (all-MiniLM-L6-v2)")
+        except Exception as exc:
+            print(f"Zero-shot classifier unavailable ({exc}); falling back to regex templates.")
+            for r in reviews:
+                r = enrich_review(r)
+                r["confidence"] = 1.0
+                r["classification_method"] = "regex-fallback"
+    else:
+        for r in reviews:
+            r = enrich_review(r)
+            r["confidence"] = 1.0
+            r["classification_method"] = "regex-template"
+
     print(f"Migrating {len(reviews)} reviews...")
     count = 0
     for r in reviews:
-        r = enrich_review(r)
-        
-        # derive year_month for fast grouping (e.g. '2026-01')
-        year_month = r["date"][:7] 
-        
+        year_month = r["date"][:7]
         cursor.execute('''
-            INSERT INTO reviews (review_id, product, model, rating, date, year_month, reviewer, text, category_tag, complaint_snippet)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO reviews (
+                review_id, product, model, rating, date, year_month,
+                reviewer, text, category_tag, complaint_snippet,
+                confidence, classification_method
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ''', (
             r["review_id"],
             r["product"],
@@ -139,7 +162,9 @@ def setup_database():
             r["reviewer"],
             r["text"],
             r["category_tag"],
-            r["complaint_snippet"]
+            r["complaint_snippet"],
+            r.get("confidence", 0.0),
+            r.get("classification_method", "unknown"),
         ))
         count += 1
 
@@ -148,4 +173,5 @@ def setup_database():
     print(f"Migration complete. {count} rows inserted.")
 
 if __name__ == "__main__":
-    setup_database()
+    import sys
+    setup_database(use_zero_shot=("--regex" not in sys.argv))

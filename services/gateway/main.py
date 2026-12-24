@@ -68,6 +68,22 @@ async def get_dashboard():
         return resp.json()
 
 
+@app.get("/api/classify/info")
+async def get_classify_info():
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.get(f"{SERVICES['analytics']}/classify/info")
+        resp.raise_for_status()
+        return resp.json()
+
+
+@app.get("/api/classify/discover")
+async def get_classify_discover():
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        resp = await client.get(f"{SERVICES['analytics']}/classify/discover")
+        resp.raise_for_status()
+        return resp.json()
+
+
 # ── Reviews ───────────────────────────────────────────────────────────────────
 @app.get("/api/reviews")
 async def get_reviews(request: Request):
