@@ -66,6 +66,14 @@ PRIORITY_KEYWORDS = [
     "main complaint", "most serious", "most urgent", "most critical",
 ]
 
+CATALOG_KEYWORDS = [
+    "all products", "what products", "which products", "list products",
+    "products available", "available products", "product catalog", "product list",
+    "all models", "what models", "which models", "list models", "models available",
+    "how many reviews", "total reviews", "how many products", "overview of products",
+    "catalog", "product lines",
+]
+
 SAFETY_TERMS = {"fire", "hazard", "dangerous", "melt", "melted", "melting", "burn", "burnt", "burning", "smoke", "shock"}
 
 
@@ -76,6 +84,9 @@ def clean_and_stem(text: str) -> list:
 
 def classify_query(query: str) -> str:
     normalized = query.lower()
+    for kw in CATALOG_KEYWORDS:
+        if kw in normalized:
+            return "catalog"
     for kw in TREND_KEYWORDS:
         if kw in normalized:
             return "trend"
@@ -226,6 +237,9 @@ async def _synthesize_with_gemini(
 
         raw_text = body["candidates"][0]["content"]["parts"][0]["text"]
         parsed = json.loads(raw_text)
+    except httpx.HTTPStatusError as exc:
+        steps.append(f"[LLM Fallback] Gemini returned HTTP {exc.response.status_code}; using deterministic template synthesis.")
+        return None
     except Exception as exc:
         steps.append(f"[LLM Fallback] Gemini unavailable ({type(exc).__name__}); using deterministic template synthesis.")
         return None
@@ -591,12 +605,65 @@ async def _build_priority_response(query: str, filters: dict, steps: list) -> di
     return {"answer": "\n".join(lines), "citations": citations, "execution_steps": steps}
 
 
+async def _build_catalog_response(query: str, steps: list) -> dict:
+    """Answer catalog/count questions directly from SQLite instead of vector search."""
+    import sqlite3
+    from collections import defaultdict
+
+    db_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "shared", "reviews.db"))
+    steps.append("[Catalog Mode] Structured SQL query against reviews.db (exact counts, not vector search).")
+    try:
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            """
+            SELECT product, model, COUNT(*) as count, ROUND(AVG(rating), 2) as avg_rating
+            FROM reviews
+            GROUP BY product, model
+            ORDER BY product, count DESC
+            """
+        ).fetchall()
+        total_row = conn.execute(
+            "SELECT COUNT(*) as total, ROUND(AVG(rating), 2) as avg_rating, MIN(date) as min_d, MAX(date) as max_d FROM reviews"
+        ).fetchone()
+        conn.close()
+    except Exception as exc:
+        steps.append(f"[Catalog Mode] SQLite error: {type(exc).__name__}")
+        return {
+            "answer": "I could not read the product catalog from the database.",
+            "citations": [],
+            "execution_steps": steps,
+        }
+
+    grouped: dict = defaultdict(list)
+    for r in rows:
+        grouped[r["product"]].append(dict(r))
+
+    lines = [
+        f"There are **{len(grouped)} product lines** and **{len(rows)} models** across "
+        f"**{total_row['total']} reviews** (avg rating **{total_row['avg_rating']}/5.0**, "
+        f"{total_row['min_d']} to {total_row['max_d']}):"
+    ]
+    for product in sorted(grouped.keys()):
+        models = grouped[product]
+        prod_total = sum(m["count"] for m in models)
+        lines.append(f"\n### {product} ({prod_total} reviews)")
+        for m in models:
+            lines.append(f"- **{m['model']}** — {m['count']} reviews (avg rating: {m['avg_rating']}/5)")
+
+    steps.append(f"[Catalog Mode] Returned {len(grouped)} product lines, {len(rows)} models, {total_row['total']} total reviews.")
+    return {"answer": "\n".join(lines), "citations": [], "execution_steps": steps, "generation_mode": "sql-catalog"}
+
+
 async def answer_question(query: str) -> dict:
     """Main orchestration — classify, extract, route, respond."""
     steps = [f"Received query: '{query}'"]
 
     query_type = classify_query(query)
     steps.append(f"[Query Classification] Type: {query_type.upper()}")
+
+    if query_type == "catalog":
+        return await _build_catalog_response(query, steps)
 
     filters = extract_entities_and_filters(query)
     steps.append(

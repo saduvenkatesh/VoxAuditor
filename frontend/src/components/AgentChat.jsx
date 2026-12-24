@@ -96,7 +96,8 @@ export default function AgentChat() {
   };
 
   // Render citation tags in response text: e.g., Replace [Review #1] with styled tags
-  const renderFormattedText = (text) => {
+  const renderFormattedText = (text, msgCitations = []) => {
+    const activeCitations = msgCitations.length > 0 ? msgCitations : currentCitations;
     // Split by citation brackets like [Review #1]
     const parts = text.split(/(\[Review #\d+\])/g);
     
@@ -104,19 +105,23 @@ export default function AgentChat() {
       const match = part.match(/\[Review #(\d+)\]/);
       if (match) {
         const citationNum = parseInt(match[1]);
-        // Find matching review in current citations
-        const matchingReview = currentCitations.find(c => c.citation_number === citationNum);
+        // Find matching review in this message's citations
+        const matchingReview = activeCitations.find(c => c.citation_number === citationNum);
         if (matchingReview) {
           return (
             <span 
               key={index} 
               className="citation-tag"
-              onClick={() => handleCitationClick(matchingReview.review_id)}
+              onClick={() => {
+                setCurrentCitations(activeCitations);
+                handleCitationClick(matchingReview.review_id);
+              }}
             >
               #{citationNum}
             </span>
           );
         }
+        return <span key={index} className="citation-tag">#{citationNum}</span>;
       }
       
       // Parse markdown-like bolding **text**
@@ -169,7 +174,7 @@ export default function AgentChat() {
                     <span>VOX AUDITOR AGENT</span>
                     {m.isErrorMode && <span style={{ color: 'var(--warning)', fontWeight: 'bold' }}>⛔ HALLUCINATION BLOCKED</span>}
                   </div>
-                  <div style={{ whiteSpace: 'pre-line' }}>{renderFormattedText(m.text)}</div>
+                  <div style={{ whiteSpace: 'pre-line' }}>{renderFormattedText(m.text, m.citations || [])}</div>
                 </div>
               ) : (
                 m.text
