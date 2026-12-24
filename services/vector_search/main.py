@@ -12,36 +12,38 @@ from datetime import datetime
 from typing import Optional
 
 import chromadb
+from chromadb.utils.embedding_functions import DefaultEmbeddingFunction
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from sentence_transformers import SentenceTransformer
-
-os.environ["USE_TF"] = "0"
-os.environ["TRANSFORMERS_NO_TF"] = "1"
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 SHARED_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "shared"))
 DB_PATH = os.path.join(SHARED_DIR, "reviews.db")
 CHROMA_DB_PATH = os.path.join(SHARED_DIR, "chroma_db")
 COLLECTION_NAME = "customer_reviews"
-EMBEDDING_MODEL = "all-MiniLM-L6-v2"
+EMBEDDING_MODEL = "all-MiniLM-L6-v2 (ONNX)"
 
 # ── Singletons ────────────────────────────────────────────────────────────────
 _chroma_client = None
 _collection = None
-_embedding_model = None
+_embedding_fn = None
 _last_index_time = None
 _index_doc_count = 0
 
 
-def _get_embedding_model():
-    global _embedding_model
-    if _embedding_model is None:
-        print(f"[VectorSearch] Loading embedding model: {EMBEDDING_MODEL}")
-        _embedding_model = SentenceTransformer(EMBEDDING_MODEL)
-        print("[VectorSearch] Embedding model loaded.")
-    return _embedding_model
+def _get_embedding_fn():
+    global _embedding_fn
+    if _embedding_fn is None:
+        print(f"[VectorSearch] Loading ONNX embedding model: {EMBEDDING_MODEL}")
+        _embedding_fn = DefaultEmbeddingFunction()
+        print("[VectorSearch] ONNX embedding model loaded.")
+    return _embedding_fn
+
+
+def _embed_texts(texts: list[str]) -> list[list[float]]:
+    vectors = _get_embedding_fn()(texts)
+    return [[float(x) for x in v] for v in vectors]
 
 
 def _get_chroma_client():
@@ -92,7 +94,7 @@ def build_index() -> bool:
     if not reviews:
         return False
 
-    model = _get_embedding_model()
+    _get_embedding_fn()
     client = _get_chroma_client()
 
     try:
@@ -126,8 +128,8 @@ def build_index() -> bool:
             "original_text": r["text"],
         })
 
-    print(f"[VectorSearch] Generating embeddings for {len(documents)} reviews...")
-    embeddings = model.encode(documents, show_progress_bar=True, batch_size=64).tolist()
+    print(f"[VectorSearch] Generating ONNX embeddings for {len(documents)} reviews...")
+    embeddings = _embed_texts(documents)
 
     BATCH_SIZE = 100
     for i in range(0, len(ids), BATCH_SIZE):
@@ -148,11 +150,13 @@ def build_index() -> bool:
 def ensure_index() -> bool:
     collection = _get_collection()
     count = collection.count()
-    if count == 0 or _reviews_db_modified():
+    global _index_doc_count, _last_index_time
+    if count == 0 or (_last_index_time is not None and _reviews_db_modified()):
         print("[VectorSearch] Index stale or empty — rebuilding...")
         return build_index()
-    global _index_doc_count
     _index_doc_count = count
+    if _last_index_time is None:
+        _last_index_time = time.time()
     print(f"[VectorSearch] Index current: {count} docs.")
     return True
 
@@ -198,8 +202,7 @@ def _build_where_filter(filters: dict) -> Optional[dict]:
 
 def do_semantic_search(query: str, filters: dict = None, n_results: int = 15) -> list:
     collection = _get_collection()
-    model = _get_embedding_model()
-    query_embedding = model.encode(query).tolist()
+    query_embedding = _embed_texts([query])[0]
     where_filter = _build_where_filter(filters)
 
     try:
@@ -239,8 +242,7 @@ def do_semantic_search(query: str, filters: dict = None, n_results: int = 15) ->
 
 def do_temporal_trend_search(query: str, product: str = None, n_results: int = 50) -> dict:
     collection = _get_collection()
-    model = _get_embedding_model()
-    query_embedding = model.encode(query).tolist()
+    query_embedding = _embed_texts([query])[0]
     where_filter = {"product": {"$eq": product}} if product else None
 
     try:
